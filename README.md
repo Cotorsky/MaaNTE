@@ -32,6 +32,40 @@
 
 </div>
 
+## 选择版本
+
+| [Cotorsky 定制版 · `cotorsky`](https://github.com/Cotorsky/MaaNTE/tree/cotorsky) | [MaaNTE 原版 · `dev`](https://github.com/Cotorsky/MaaNTE/tree/dev) |
+| --- | --- |
+| 基于 MaaNTE v1.7.1，新增「同城派送」。自动结算收益、挑选订单并派遣司机。 | 保留 [Maa-NTE/MaaNTE](https://github.com/Maa-NTE/MaaNTE) 的上游代码，适合使用官方发行版。 |
+| [查看定制内容](#cotorsky-的开发内容) · [同城派送使用说明](docs/zh_cn/introduction/CityDelivery.md) | [查看原版介绍](#maante-原版介绍) · [下载原版安装包](https://github.com/Maa-NTE/MaaNTE/releases) |
+
+## Cotorsky 的开发内容
+
+### 🚚 同城派送
+
+在 MaaNTE 中选择 **添加任务 → 都市闲趣 → 同城派送**。从大世界启动后，助手会打开都市大亨，先收取上一轮收益，再把可用司机派出去。同时派遣的司机达到上限后，任务就会结束。
+
+| 环节 | 自动操作 |
+| --- | --- |
+| 结算收益 | 进入「派遣管理」，点击「全部结算」。等「订单完成」页面出现后点击「确认」。 |
+| 挑选订单 | 滚动查看订单，优先派高星单。跳过已完成、派遣中和只能追踪的特殊订单。 |
+| 选择司机 | 按预估评级选择排名最靠前的可用司机，核对头像选框和预估栏中的姓名后再提交。 |
+| 刷新订单 | 整份列表都没有可派订单时才使用剩余免费刷新次数。刷新后仍无可派订单且次数用完，就停止。 |
+
+例如，列表中只剩一笔已完成的五星单和一笔可派的三星单时，助手会先派三星单，不会提前消耗刷新次数。
+
+**使用条件**　游戏界面请设为简体中文，建议使用 1280×720 窗口和桌面端前台控制器。派遣可能消耗都市活力。运行前请阅读下方原项目的免责声明与风险提示。
+
+**开发进度**　定制版提供源码。当前已通过 28 组离线回放，部分场景使用模拟画面，完整流程仍待实机验证。上游收录进度见 [PR #463](https://github.com/Maa-NTE/MaaNTE/pull/463)。
+
+[任务配置](assets/resource/tasks/CityDelivery.json) · [流程定义](assets/resource/base/pipeline/CityDelivery/CityDelivery.json) · [派遣逻辑](agent/custom/action/city_delivery.py) · [单元测试](tests/test_city_delivery.py)
+
+---
+
+## MaaNTE 原版介绍
+
+以下保留 [Maa-NTE/MaaNTE](https://github.com/Maa-NTE/MaaNTE) 的原版说明。下方的下载链接指向上游发行版。
+
 > [!Caution]
 >
 > 近期出现大量账号二次分发本软件，甚至冒充官方账号。通过非官方途径获取的软件可能**含有病毒**，并且一般不是最新版本。请务必从 [GitHub Releases](https://github.com/1bananachicken/MaaNTE/releases) 等官方渠道下载。
@@ -83,7 +117,6 @@
 - 💎 自动领取奖励
   - 🎁 活跃度
   - 📅 环期赏令
-- 🚚 [同城派送](docs/zh_cn/introduction/CityDelivery.md)
 - 🐾 粉爪大劫案
   - 🔄 支持无限循环挂机
   - 📊 收益统计与日志记录
