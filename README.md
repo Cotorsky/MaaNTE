@@ -36,10 +36,16 @@
 
 | [Cotorsky 定制版 · `cotorsky`](https://github.com/Cotorsky/MaaNTE/tree/cotorsky) | [MaaNTE 原版 · `dev`](https://github.com/Cotorsky/MaaNTE/tree/dev) |
 | --- | --- |
-| 基于 MaaNTE v1.7.1，新增「同城派送」。自动结算收益、挑选订单并派遣司机。 | 保留 [Maa-NTE/MaaNTE](https://github.com/Maa-NTE/MaaNTE) 的上游代码，适合使用官方发行版。 |
+| 基于 MaaNTE v1.7.1，新增「同城派送」和挂机任务自动调整游戏窗口。 | 保留 [Maa-NTE/MaaNTE](https://github.com/Maa-NTE/MaaNTE) 的上游代码，适合使用官方发行版。 |
 | [查看定制内容](#cotorsky-的开发内容) · [同城派送使用说明](docs/zh_cn/introduction/CityDelivery.md) | [查看原版介绍](#maante-原版介绍) · [下载原版安装包](https://github.com/Maa-NTE/MaaNTE/releases) |
 
 ## Cotorsky 的开发内容
+
+### 🖥️ 挂机任务自动调整窗口
+
+在 Windows 桌面端使用 MXU，保留任务组名称 **挂机任务**。开始执行时，助手会记住当前游戏窗口的位置、大小和显示状态，把游戏画面临时调整到 **1280×720**。同一批任务共用这个尺寸，最后一项结束、失败或手动停止后自动还原。实时辅助不触发调整。
+
+只处理当前控制器连接的本地异环窗口，不修改 Windows 桌面分辨率或游戏画质选项。识别依据是任务组名称、控制器和任务入口。如果同一个入口也在使用相同控制器的其他任务组中启用，会跳过该入口的自动调整。独占全屏、游戏主动锁定尺寸或重建窗口时可能无法调整或还原，可先切到窗口模式。
 
 ### 🚚 同城派送
 
