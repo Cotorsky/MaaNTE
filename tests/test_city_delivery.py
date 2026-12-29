@@ -75,6 +75,59 @@ class CityDeliveryTest(unittest.TestCase):
         self.frame.read.return_value = [("特殊订单", (1025, 133))]
         self.assertIsNotNone(self.frame.unavailable_reason())
 
+    def test_grey_plus_and_bright_portrait_with_dark_corners(self):
+        slot = self.img[99:128, -85:-56]
+        slot[:] = 35
+        slot[13:16, 4:25] = 130
+        slot[4:25, 13:16] = 130
+        self.assertTrue(self.frame.has_plus())
+        # 复现闪银头像的亮十字和暗角，几何形状不变，仅改变颜色。
+        slot[13:16, 4:25] = (127, 186, 250)
+        slot[4:25, 13:16] = (127, 186, 250)
+        self.assertFalse(self.frame.has_plus())
+
+    def test_tracking_follows_row_shift_but_not_another_order_with_the_same_stars(self):
+        self.add_stars(166, 5)
+        self.add_stars(243, 5)
+        self.img[153:167, 46:78] = (80, 120, 200)
+        self.img[230:244, 46:78] = (80, 120, 200)
+        self.task.tracking[(5, 1)] = self.frame.order_icon(243)
+        self.task.order_sent(0)
+        self.assertEqual(self.task.find_order(self.frame, set())[1], (5, 243))
+        self.img[153:167, 46:78] = (210, 60, 30)
+        self.assertEqual(self.task.find_order(self.frame, set())[1], (5, 166))
+        self.task.act.assert_not_called()
+
+    def test_rejected_four_star_does_not_trigger_another_full_scan(self):
+        self.add_stars(166, 3)
+        self.add_stars(243, 4)
+        self.img[120:326, 303:309] = 155
+        bottom = delivery.Frame(self.ctx, np.zeros_like(self.img))
+        bottom.img[324:530, 303:309] = 155
+        bottom.read = Mock(return_value=[])
+        self.task.scroll = Mock(side_effect=[bottom, self.frame])
+        ranked = {}
+        f, first = self.task.find_order(self.frame, set(), ranked)
+        self.assertEqual(first, (4, 243))
+        _, second = self.task.find_order(f, {f.order_key(*first)}, ranked)
+        self.assertEqual(second, (3, 166))
+        self.assertEqual(self.task.scroll.call_count, 2)
+
+    def test_free_refresh_clears_tracking_only_after_confirmation(self):
+        self.task.tracking[(5, 0)] = self.frame.order_icon(166)
+        self.task.last_refresh = float("inf")
+        self.img[565:578, 53:97] = 220
+        self.frame.read.return_value = [("刷新：1/1", (166, 573))]
+        self.task.wait = Mock(side_effect=TimeoutError)
+        with patch.object(delivery, "PrintT"), self.assertRaises(TimeoutError):
+            self.task.refresh(self.frame)
+        self.assertIn((5, 0), self.task.tracking)
+        self.task.last_refresh = float("inf")
+        self.task.wait = Mock(return_value=self.frame)
+        with patch.object(delivery, "PrintT"):
+            self.task.refresh(self.frame)
+        self.assertFalse(self.task.tracking)
+
     def test_scrollbar_remains_detectable_after_dimming(self):
         self.img[270:476, 303:309] = 155
         self.assertEqual(delivery.thumb(self.img), (306, 270, 206))

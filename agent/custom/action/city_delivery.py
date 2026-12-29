@@ -11,6 +11,8 @@ from maa.custom_action import CustomAction
 from utils.logger import logger
 from utils.maafocus import PrintT
 
+TRACK_ONLY = "特殊订单仅可追踪"
+
 
 class Done(Exception):
     """游戏给出了正常的结束条件。"""
@@ -163,7 +165,7 @@ class Frame:
             return blocked.group()
         # 普通订单在「亲自派送」页也有追踪按钮，不可只凭追踪过滤。
         if not self.active_tab() and "追踪" in action and self.find("特殊订单", self.w - 330, 75, self.w - 105, 157):
-            return "特殊订单仅可追踪"
+            return TRACK_ONLY
         return None
 
     def order_key(self, n, y):
@@ -172,13 +174,25 @@ class Frame:
         offset = (bar[1] - 120) * 426 / bar[2] if bar else 0
         return n, round((y + offset - 166) / 77.4)
 
-    def candidates(self, skipped, *, log=True):
+    def order_icon(self, y):
+        # 只取货物图标下半部，列表首行被裁掉标题时也可比对。不要保留整帧。
+        return self.img[y - 13 : y + 1, 46:78].copy()
+
+    def matches_icon(self, y, icon):
+        # 滑动或移除上一单后允许图标有几像素的位移。
+        area = self.img[y - 16 : y + 4, 43:81]
+        error = cv2.matchTemplate(area, icon, cv2.TM_SQDIFF_NORMED)
+        return error.min() < 0.06
+
+    def candidates(self, skipped, *, tracking=None, log=True):
         # 标签中心通常在星星下方约 10 像素。只排除同一行，保留同名、同星的其他单。
         labels = self.read(202, 105, 300, 537)
         visible = []
         for n, y in orders(self.img):
             key = self.order_key(n, y)
             if key in skipped:
+                continue
+            if tracking and key in tracking and self.matches_icon(y, tracking[key]):
                 continue
             reason = next(
                 (
@@ -199,6 +213,8 @@ class Frame:
             if reason:
                 if log:
                     logger.info("[CityDelivery] 跳过 %d 星订单 y=%d，%s", n, y, reason)
+                    if reason == TRACK_ONLY and tracking is not None:
+                        tracking[key] = self.order_icon(y)
                 skipped.add(key)
             else:
                 visible.append((n, y))
@@ -208,11 +224,15 @@ class Frame:
         return stars(gold(self.img[140:190, -170:]), 32, 25)
 
     def has_plus(self):
-        box = cv2.cvtColor(self.img[99:128, -85:-56], cv2.COLOR_BGR2GRAY)
+        # 空位的加号是灰色的。闪银的眼睛、头发和脸颊也会形成亮十字和四个暗点。
+        slot = self.img[99:128, -85:-56]
+        if np.ptp(slot, axis=2).mean() > 15:
+            return False
+        box = cv2.cvtColor(slot, cv2.COLOR_BGR2GRAY)
         return (
             box[13:16, 6:23].mean() > 100
             and box[6:23, 13:16].mean() > 100
-            and all(box[y, x] < 85 for x in (7, 21) for y in (7, 21))
+            and all(box[y - 2 : y + 3, x - 2 : x + 3].mean() < 85 for x in (7, 21) for y in (7, 21))
         )
 
     def is_empty(self):
@@ -232,6 +252,7 @@ class Delivery:
         self.controller = context.tasker.controller
         self.until = time.monotonic() + 300
         self.stage = "start"
+        self.tracking = {}
 
     def guard(self):
         if self.ctx.tasker.stopping:
@@ -458,7 +479,7 @@ class Delivery:
             self.act(f, (c, 665))
         return False
 
-    def scroll(self, f, target):
+    def scroll(self, f, target, skipped):
         x, y, height = thumb(f.img)
         before = orders(f.img)
         start = y + height // 2
@@ -471,7 +492,11 @@ class Delivery:
             bar = thumb(a.img)
             # 新订单已经稳定显示且有五星时，不必等滑块精确落在预定像素。
             reached = bar and abs(bar[1] - target) <= 7
-            found = not reached and rows != before and any(n == 5 for n, _ in a.candidates(set(), log=False))
+            found = (
+                not reached
+                and rows != before
+                and any(n == 5 for n, _ in a.candidates(skipped.copy(), tracking=self.tracking, log=False))
+            )
             if not (found or reached) or not a.board():
                 return None
             return tuple(rows), None if found else bar[1]
@@ -480,30 +505,43 @@ class Delivery:
         logger.debug("[CityDelivery] 滚动后滑块=%s 订单=%s", thumb(result.img), orders(result.img))
         return result
 
-    def find_order(self, f, skipped):
+    def scan_orders(self, f, skipped, ranked):
         # 以滑块长度推算当前视口覆盖范围，相邻页保留重叠，避免漏掉半行。
         bar = thumb(f.img)
-        if bar and bar[1] > 125 and not any(n == 5 for n, _ in f.candidates(skipped)):
-            f = self.scroll(f, 120)
-        best = None
+        if bar and bar[1] > 125 and not any(n == 5 for n, _ in f.candidates(skipped, tracking=self.tracking)):
+            f = self.scroll(f, 120, skipped)
+        seen = {}
         while True:
             self.guard()
             bar = thumb(f.img)
-            for n, y in f.candidates(skipped):
-                if not best or n > best[0]:
-                    best = n, y, bar
-            if not bar or (best and best[0] == 5):
-                break
+            for n, y in f.candidates(skipped, tracking=self.tracking):
+                if n == 5:
+                    # 提前命中五星时，列表还没扫完，不能缓存不完整的低星排序。
+                    return f, (n, y)
+                seen.setdefault(f.order_key(n, y), (y, bar))
+            if not bar or bar[1] + bar[2] >= 523:
+                ranked.update(seen)
+                return f, None
             _, top, height = bar
-            if top + height >= 523:
-                break
-            f = self.scroll(f, min(530 - height, top + int(height * 0.74)))
-        if not best:
+            f = self.scroll(f, min(530 - height, top + int(height * 0.74)), skipped)
+
+    def find_order(self, f, skipped, ranked=None):
+        # 同一份列表只做一次完整扫描。点开特殊单后按原排名定位下一单，再从新画面复核。
+        if ranked is None:
+            ranked = {}
+        if not ranked:
+            f, immediate = self.scan_orders(f, skipped, ranked)
+            if immediate:
+                return f, immediate
+        best = max((key for key in ranked if key not in skipped), key=lambda key: key[0], default=None)
+        if best is None:
             return f, None
-        n, y, where = best
+        n, _ = best
+        y, where = ranked[best]
+        bar = thumb(f.img)
         if where and bar and abs(bar[1] - where[1]) > 6:
-            f = self.scroll(f, where[1])
-        matches = [cy for s, cy in f.candidates(skipped) if s == n]
+            f = self.scroll(f, where[1], skipped)
+        matches = [cy for s, cy in f.candidates(skipped, tracking=self.tracking) if f.order_key(s, cy) == best]
         if not matches:
             raise RuntimeError("orders changed while scanning")
         y = min(matches, key=lambda v: abs(v - y))
@@ -511,9 +549,10 @@ class Delivery:
 
     def best_order(self, f):
         skipped = set()
+        ranked = {}
         while True:
             self.guard()
-            f, candidate = self.find_order(f, skipped)
+            f, candidate = self.find_order(f, skipped, ranked)
             if candidate is None:
                 return f, None
             n, y = candidate
@@ -545,9 +584,17 @@ class Delivery:
                 )
                 reason = f.unavailable_reason()
             if not reason:
-                return f, n
+                return f, key
             logger.info("[CityDelivery] 选单后跳过 %d 星订单 y=%d，%s", n, y, reason)
+            if reason == TRACK_ONLY:
+                self.tracking[key] = f.order_icon(y)
             skipped.add(key)
+
+    def order_sent(self, slot):
+        # 派成功后该行离开待派列表，后面的行依次前移。复用前还要核对星级和图标。
+        self.tracking = {
+            (n, row - 1 if row > slot else row): icon for (n, row), icon in self.tracking.items() if row != slot
+        }
 
     def refresh(self, f):
         before = orders(f.img)
@@ -580,6 +627,7 @@ class Delivery:
             return False
 
         self.wait("refresh result", refreshed, True)
+        self.tracking.clear()
 
     def send(self, f, n):
         if not f.active_tab() or f.unavailable_reason() or f.detail_stars() != n:
@@ -609,6 +657,13 @@ class Delivery:
         # 预览可能默认高亮第一名。仍要显式点选，且只从点击后的新截图确认。
         self.stage = "select driver"
         self.act(f, point)
+        last_issue = None
+
+        def pending(reason):
+            nonlocal last_issue
+            if reason != last_issue:
+                logger.debug("[CityDelivery] 等待确认司机 %s，%s", point, reason)
+                last_issue = reason
 
         def chosen(a):
             if not (
@@ -616,16 +671,18 @@ class Delivery:
                 and a.picker()
                 and a.detail_stars() == n
                 and available_driver(a.img) == point
-                and not a.has_plus()
                 and np.count_nonzero(pink(a.img[y - 55 : y + 55, x - 56 : x + 56])) > 400
-                and a.find("本单预估", 413, 67, 764, 118)
-                and a.button()
-                and a.img[620:638, -335:-288].mean() >= 176
             ):
-                return None
+                return pending("订单、司机列表或选框尚未就绪")
+            if a.has_plus():
+                return pending("司机栏仍是加号")
+            if not a.find("本单预估", 413, 67, 764, 118) or not a.button() or a.img[620:638, -335:-288].mean() < 176:
+                return pending("预估栏或派遣按钮尚未就绪")
             name = a.text(x - 51, y + 47, x + 59, y + 93)
             preview = a.text(480, 125, 620, 185)
-            return name if name and name == preview else None
+            if not name or name != preview:
+                return pending("列表和预估栏姓名未匹配")
+            return name
 
         f = self.wait("driver selected", chosen, True)
         logger.info("[CityDelivery] 已选择司机 %s", chosen(f))
@@ -666,7 +723,11 @@ class Delivery:
             if not orders(f.img):
                 self.refresh(f)
                 continue
-            if not f.active_tab() and not f.unavailable_reason() and f.candidates(set(), log=False):
+            if (
+                not f.active_tab()
+                and not f.unavailable_reason()
+                and f.candidates(set(), tracking=self.tracking, log=False)
+            ):
                 tab = f.driver_tab()
                 if not tab:
                     raise RuntimeError("driver tab unavailable")
@@ -675,12 +736,14 @@ class Delivery:
                 if not orders(f.img):
                     self.refresh(f)
                     continue
-            f, n = self.best_order(f)
-            if n is None:
+            f, candidate = self.best_order(f)
+            if candidate is None:
                 logger.info("[CityDelivery] 本轮无可派订单，检查免费刷新次数")
                 self.refresh(f)
                 continue
+            n, slot = candidate
             self.send(f, n)
+            self.order_sent(slot)
 
 
 @AgentServer.custom_action("city_delivery")
