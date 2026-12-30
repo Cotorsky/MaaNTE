@@ -11,7 +11,9 @@ from maa.custom_action import CustomAction
 from utils.logger import logger
 from utils.maafocus import PrintT
 
-TRACK_ONLY = "特殊订单仅可追踪"
+FIRST_DELIVERY = "需先完成一次配送"
+BUSY = re.compile(r"已完成|已派遣|派遣中|派送中|配送中|已派送|已配送")
+COUNTDOWN = re.compile(r"\d+(?:小?时|分钟|分\d+秒|秒)")
 
 
 class Done(Exception):
@@ -20,6 +22,21 @@ class Done(Exception):
 
 class Interrupted(Exception):
     pass
+
+
+class FirstDeliveryRequired(Exception):
+    """仅当前订单有首次配送要求，其他订单仍可派遣。"""
+
+
+def first_delivery_required(message):
+    # 客户端用词和顺序可能不同，不能把「已完成一次配送」之类的成功消息当作限制。
+    if not re.search("派送|配送|运送|送达|送货|订单", message):
+        return False
+    if not re.search("需|请先|必须|未完成|尚未|无法|不能|才可|才能|方可|后可|后解锁|后开放", message):
+        return False
+    manual = re.search("亲自|自己|自行|手动", message)
+    first = re.search("[一1１]次|首次|首单|初次|先完成|完成过", message)
+    return bool((manual or first) and ("派遣" in message or (manual and first)))
 
 
 def gold(a):
@@ -87,6 +104,7 @@ class Frame:
         self.c = self.w // 2
         self.img = raw if self.scale == 1 else cv2.resize(raw, (self.w, 720), interpolation=cv2.INTER_AREA)
         self.cache = {}
+        self.needs_first_delivery = False
 
     def read(self, *roi):
         if roi not in self.cache:
@@ -113,10 +131,14 @@ class Frame:
 
     def check_notice(self):
         c = self.c
-        msg = self.text(c - 240, 317, c + 240, 402)
+        msg = self.text(c - 320, 317, c + 320, 402)
         if re.search(r"(同时)?派遣(司机)?数量已达(到)?上限|同时派遣.{0,5}上限", msg):
             raise Done("full")
-        if re.search(r"活力不足|活力已耗尽|无法派遣|没有可用司机|暂无可用司机|无可派遣司机", msg):
+        if re.search(r"活力不足|活力已耗尽|没有可用司机|暂无可用司机|无可派遣司机", msg):
+            raise Done("unavailable")
+        # 横幅可能只出现一帧。订单前置条件优先于同一条提示中的「无法派遣」。
+        self.needs_first_delivery = first_delivery_required(msg)
+        if "无法派遣" in msg and not self.needs_first_delivery:
             raise Done("unavailable")
         return msg
 
@@ -160,12 +182,36 @@ class Frame:
     def unavailable_reason(self):
         # 订单详情的灰色「已完成」和结算弹窗「订单完成」是不同状态。
         action = self.text(self.w - 370, 580, self.w - 20, 675)
-        blocked = re.search("已完成|已派遣|派遣中|派送中|不可派遣|无法派遣", action)
-        if blocked:
-            return blocked.group()
-        # 普通订单在「亲自派送」页也有追踪按钮，不可只凭追踪过滤。
-        if not self.active_tab() and "追踪" in action and self.find("特殊订单", self.w - 330, 75, self.w - 105, 157):
-            return TRACK_ONLY
+        blocked = BUSY.search(action) or re.search("不可派遣|无法派遣", action)
+        return blocked.group() if blocked else None
+
+    def row_title(self, y):
+        if y < 151:
+            return ""
+        return re.sub(r"[^\u4e00-\u9fff]", "", self.text(84, y - 48, 240, y - 15))
+
+    def detail_matches(self, y):
+        # 切换同星订单时左侧选框会先移动，右侧可能还在显示上一单。
+        if y < 151:  # 顶部残行的标题被列表边界遮住
+            return True
+        title = self.row_title(y)
+        detail = re.sub(r"[^\u4e00-\u9fff]", "", self.text(self.w - 306, 77, self.w - 102, 116))
+        return min(len(title), len(detail)) >= 3 and (title in detail or detail in title)
+
+    def row_status(self, y, labels):
+        # 进行中的订单在行尾显示绿色倒计时，通常没有「派遣中」字样。
+        badge = self.img[y : y + 20, 220:296]
+        b, g, r = cv2.split(badge.astype(np.int16))
+        green = (g > 105) & (g > r + 40) & (b > r + 25) & (g > b - 15)
+        if np.count_nonzero(green) >= 45 and np.count_nonzero(green.any(axis=0)) >= 16:
+            return "派遣中（倒计时）"
+        for text, (x, cy) in labels:
+            if x > 220 and abs(cy - y - 10) <= 16 and (BUSY.search(text) or COUNTDOWN.search(text)):
+                return text
+        if np.count_nonzero(np.min(badge, axis=2) > 150) > 55:
+            label = self.text(219, y - 14, 299, min(537, y + 23))
+            if BUSY.search(label) or COUNTDOWN.search(label):
+                return label
         return None
 
     def order_key(self, n, y):
@@ -193,28 +239,16 @@ class Frame:
             if key in skipped:
                 continue
             if tracking and key in tracking and self.matches_icon(y, tracking[key]):
+                skipped.add(key)
                 continue
-            reason = next(
-                (
-                    text
-                    for text, (x, cy) in labels
-                    if x > 220 and abs(cy - y - 10) <= 21 and re.search("已完成|已派遣|派遣中|派送中", text)
-                ),
-                None,
-            )
-            # 贴近列表底部时整列 OCR 可能漏字，按状态标签的白色字迹再读局部。
-            badge = self.img[y : y + 20, 232:295]
-            if not reason and np.count_nonzero(np.min(badge, axis=2) > 150) > 55:
-                label = self.text(219, y - 14, 299, min(537, y + 23))
-                if re.search("已完成|已派遣|派遣中|派送中", label):
-                    reason = label
+            reason = self.row_status(y, labels)
             if not reason and self.row_selected(y) and self.detail_stars() == n:
-                reason = self.unavailable_reason()
+                blocked = self.unavailable_reason()
+                if blocked and self.detail_matches(y):
+                    reason = blocked
             if reason:
                 if log:
                     logger.info("[CityDelivery] 跳过 %d 星订单 y=%d，%s", n, y, reason)
-                    if reason == TRACK_ONLY and tracking is not None:
-                        tracking[key] = self.order_icon(y)
                 skipped.add(key)
             else:
                 visible.append((n, y))
@@ -253,6 +287,7 @@ class Delivery:
         self.until = time.monotonic() + 300
         self.stage = "start"
         self.tracking = {}
+        self.tab_unconfirmed = False
 
     def guard(self):
         if self.ctx.tasker.stopping:
@@ -269,13 +304,16 @@ class Delivery:
         f.check_notice()
         return f
 
-    def wait(self, stage, match, stable=False, timeout=12):
+    def wait(self, stage, match, stable=False, timeout=12, *, attempting=False):
         self.stage = stage
         end = time.monotonic() + timeout
         previous = None
         while time.monotonic() < end:
             f = self.capture()
-            key = match(f)
+            if f.needs_first_delivery and attempting:
+                raise FirstDeliveryRequired
+            # 等上一单的横幅消失再做下一步，避免同一提示误伤下一单。
+            key = None if f.needs_first_delivery else match(f)
             if key and (not stable or previous == key):
                 return f
             # 切页期间可能先得到 numpy.bool_(False)，下一帧才是订单元组。
@@ -518,7 +556,7 @@ class Delivery:
                 if n == 5:
                     # 提前命中五星时，列表还没扫完，不能缓存不完整的低星排序。
                     return f, (n, y)
-                seen.setdefault(f.order_key(n, y), (y, bar))
+                seen.setdefault(f.order_key(n, y), bar)
             if not bar or bar[1] + bar[2] >= 523:
                 ranked.update(seen)
                 return f, None
@@ -533,61 +571,98 @@ class Delivery:
             f, immediate = self.scan_orders(f, skipped, ranked)
             if immediate:
                 return f, immediate
-        best = max((key for key in ranked if key not in skipped), key=lambda key: key[0], default=None)
-        if best is None:
-            return f, None
-        n, _ = best
-        y, where = ranked[best]
-        bar = thumb(f.img)
-        if where and bar and abs(bar[1] - where[1]) > 6:
-            f = self.scroll(f, where[1], skipped)
-        matches = [cy for s, cy in f.candidates(skipped, tracking=self.tracking) if f.order_key(s, cy) == best]
-        if not matches:
+        for key in sorted(ranked, key=lambda item: item[0], reverse=True):
+            if key in skipped:
+                continue
+            self.guard()
+            where = ranked[key]
+            bar = thumb(f.img)
+            if where and bar and abs(bar[1] - where[1]) > 6:
+                f = self.scroll(f, where[1], skipped)
+            for n, y in f.candidates(skipped, tracking=self.tracking):
+                if f.order_key(n, y) == key:
+                    return f, (n, y)
+            # 滚动回来时派遣倒计时可能刚出现。已确认失效就改选下一单，不能再点旧坐标。
+            if key in skipped:
+                continue
             raise RuntimeError("orders changed while scanning")
-        y = min(matches, key=lambda v: abs(v - y))
-        return f, (n, y)
+        return f, None
 
-    def best_order(self, f):
+    def select_order(self, f, n, y):
+        def selected(a):
+            if not a.row_selected(y) or a.detail_stars() != n or not a.board() or not a.detail_matches(y):
+                return None
+            reason = a.unavailable_reason() or a.row_status(y, a.read(202, 105, 300, 537))
+            if reason:
+                return reason
+            if not a.active_tab():
+                return "personal" if a.driver_tab() else None
+            return "dispatch" if a.button() or a.has_plus() else None
+
+        if not f.row_selected(y) or f.detail_stars() != n:
+            self.act(f, (178, max(121, y - 14)))
+            f = self.wait("order selection", selected, True, attempting=True)
+        elif not selected(f):
+            # 已有选框时只等详情追上，不重复点同一行。
+            f = self.wait("order details", selected, True, attempting=True)
+        state = selected(f)
+        if state == "personal":
+            # 特殊订单也尝试切换一次。「追踪」是亲自派送页的按钮，不能用它判断是否可派。
+            self.act(f, f.driver_tab())
+            started = time.monotonic()
+
+            def switched(a):
+                state = selected(a)
+                if state == "personal":
+                    # 只有同一订单仍稳定停在亲自派送页才跳过，未知页面不能继续点击。
+                    return "unchanged" if time.monotonic() - started >= 3 else None
+                return state
+
+            f = self.wait("restore driver tab", switched, True, attempting=True)
+            state = switched(f)
+            if state == "unchanged":
+                self.tab_unconfirmed = True
+                return f, "切换后仍在亲自派送页"
+        return f, None if state == "dispatch" else state
+
+    def after_rejection(self):
+        def cleared(a):
+            if a.picker():
+                return "picker"
+            return "board" if a.board() else None
+
+        f = self.wait("first delivery notice", cleared, True)
+        if f.picker():
+            self.act(f, key=27)
+            f = self.wait("leave rejected order", lambda a: a.board() and not a.picker(), True)
+        return f
+
+    def dispatch_best(self, f):
         skipped = set()
         ranked = {}
         while True:
             self.guard()
             f, candidate = self.find_order(f, skipped, ranked)
             if candidate is None:
-                return f, None
+                return f, False
             n, y = candidate
             key = f.order_key(n, y)
+            icon = f.order_icon(y)
             logger.info("[CityDelivery] %d-star order y=%d", n, y)
-
-            def selected(a, row=y, rating=n):
-                if not a.row_selected(row) or a.detail_stars() != rating or not a.board():
-                    return None
-                reason = a.unavailable_reason()
-                if reason:
-                    return reason
-                if not a.active_tab():
-                    return "personal"
-                return "dispatch" if a.button() or a.has_plus() else None
-
-            if not selected(f):
-                self.act(f, (178, max(121, y - 14)))
-                f = self.wait("order selection", selected, True)
-            reason = f.unavailable_reason()
-            if not reason and not f.active_tab():
-                # 某些单会自动把界面切回亲自派送。选中下一笔后再恢复司机页。
-                tab = f.driver_tab()
-                if not tab:
-                    raise RuntimeError("driver tab unavailable")
-                self.act(f, tab)
-                f = self.wait(
-                    "restore driver tab", lambda a: selected(a) if a.active_tab() else a.unavailable_reason(), True
-                )
-                reason = f.unavailable_reason()
-            if not reason:
-                return f, key
+            try:
+                f, reason = self.select_order(f, n, y)
+                if not reason:
+                    if self.send(f, n, y):
+                        # 有时订单保留在原处，其他订单的行号也不变。
+                        self.tracking[key] = icon
+                    else:
+                        self.order_sent(key[1])
+                    return f, True
+            except FirstDeliveryRequired:
+                reason = FIRST_DELIVERY
+                f = self.after_rejection()
             logger.info("[CityDelivery] 选单后跳过 %d 星订单 y=%d，%s", n, y, reason)
-            if reason == TRACK_ONLY:
-                self.tracking[key] = f.order_icon(y)
+            self.tracking[key] = icon
             skipped.add(key)
 
     def order_sent(self, slot):
@@ -597,6 +672,9 @@ class Delivery:
         }
 
     def refresh(self, f):
+        if self.tab_unconfirmed:
+            logger.warning("[CityDelivery] 有订单未能确认司机页，保留免费刷新次数")
+            raise Done("unavailable")
         before = orders(f.img)
         text = f.text(0, 540, 318, 681)
         if "刷新" in text and f.img[565:578, 53:97].mean() < 175:
@@ -629,9 +707,13 @@ class Delivery:
         self.wait("refresh result", refreshed, True)
         self.tracking.clear()
 
-    def send(self, f, n):
+    def send(self, f, n, y_order):
+        """提交后等待列表更新。返回原位置是否仍显示正在派遣的订单。"""
         if not f.active_tab() or f.unavailable_reason() or f.detail_stars() != n:
             raise RuntimeError("order is not ready for dispatch")
+        key = f.order_key(n, y_order)
+        icon = f.order_icon(y_order)
+        title = f.row_title(y_order)
         if not f.has_plus():
             # 从已选司机的订单恢复时，头像会覆盖加号。必须仍能确认司机页和头像外环。
             ring = cv2.cvtColor(f.img[78:149, -107:-35], cv2.COLOR_BGR2GRAY)
@@ -644,12 +726,15 @@ class Delivery:
             and a.active_tab()
             and (available_driver(a.img) or a.find("暂无可用司机|没有可用司机", 15, 130, 400, 586)),
             True,
+            attempting=True,
         )
         if not f.find("预估评级", 15, 610, 315, 673):
             self.act(f, (155, 636))
-            f = self.wait("rating sort", lambda a: a.find("预估评级", 13, 303, 353, 608))
+            f = self.wait("rating sort", lambda a: a.find("预估评级", 13, 303, 353, 608), attempting=True)
             self.act(f, f.find("预估评级", 13, 303, 353, 608))
-            f = self.wait("rating sorted", lambda a: a.picker() and a.find("预估评级", 15, 610, 315, 673), True)
+            f = self.wait(
+                "rating sorted", lambda a: a.picker() and a.find("预估评级", 15, 610, 315, 673), True, attempting=True
+            )
         point = available_driver(f.img)
         if not point:
             raise Done("unavailable")
@@ -684,7 +769,7 @@ class Delivery:
                 return pending("列表和预估栏姓名未匹配")
             return name
 
-        f = self.wait("driver selected", chosen, True)
+        f = self.wait("driver selected", chosen, True, attempting=True)
         logger.info("[CityDelivery] 已选择司机 %s", chosen(f))
         self.act(f, f.button())
         dismissed = set()
@@ -692,13 +777,28 @@ class Delivery:
         def submitted(a):
             # 满员横幅在 capture 中先于背景判定。原面板未关闭时绝不重发。
             if a.board() and not a.picker():
-                return True
+                rows = orders(a.img)
+                if not rows:
+                    return "empty" if a.is_empty() else None
+                # 面板刚关闭时仍可能显示提交前的列表。等到列表变化或本单出现派遣状态。
+                row = next((cy for stars, cy in rows if a.order_key(stars, cy) == key), None)
+                if row is None or not a.matches_icon(row, icon):
+                    return tuple(rows)
+                current = a.row_title(row)
+                if title and current and current != title:
+                    return tuple(rows)
+                if a.row_status(row, a.read(202, 105, 300, 537)):
+                    return "busy"
+                if a.row_selected(row) and a.detail_matches(row) and a.unavailable_reason():
+                    return "busy"
+                return None
             if not a.picker():
                 self.dialog(a, dismissed, "send")
             return False
 
-        self.wait("dispatch result", submitted, True, 15)
+        result = self.wait("dispatch result", submitted, True, 15, attempting=True)
         PrintT(self.ctx, "delivery.sent", n)
+        return submitted(result) == "busy"
 
     def dispatch(self):
         self.last_refresh = float("inf")
@@ -723,27 +823,10 @@ class Delivery:
             if not orders(f.img):
                 self.refresh(f)
                 continue
-            if (
-                not f.active_tab()
-                and not f.unavailable_reason()
-                and f.candidates(set(), tracking=self.tracking, log=False)
-            ):
-                tab = f.driver_tab()
-                if not tab:
-                    raise RuntimeError("driver tab unavailable")
-                self.act(f, tab)
-                f = self.wait("driver tab", lambda a: ready(a) if a.active_tab() else a.unavailable_reason(), True)
-                if not orders(f.img):
-                    self.refresh(f)
-                    continue
-            f, candidate = self.best_order(f)
-            if candidate is None:
+            f, sent = self.dispatch_best(f)
+            if not sent:
                 logger.info("[CityDelivery] 本轮无可派订单，检查免费刷新次数")
                 self.refresh(f)
-                continue
-            n, slot = candidate
-            self.send(f, n)
-            self.order_sent(slot)
 
 
 @AgentServer.custom_action("city_delivery")
