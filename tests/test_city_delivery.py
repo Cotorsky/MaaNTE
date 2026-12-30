@@ -65,15 +65,78 @@ class CityDeliveryTest(unittest.TestCase):
         self.img[474:513, 23:27] = 245
         self.frame.detail_stars = Mock(return_value=5)
         self.frame.text = Mock(return_value="已完成")
-        _, candidate = self.task.best_order(self.frame)
-        self.assertIsNone(candidate)
+        _, sent = self.task.dispatch_best(self.frame)
+        self.assertFalse(sent)
         self.task.act.assert_not_called()
 
-    def test_tracking_is_not_enough_to_exclude_normal_orders(self):
+    def test_tracking_is_not_enough_to_exclude_even_special_orders(self):
         self.frame.text = Mock(return_value="追踪")
         self.assertIsNone(self.frame.unavailable_reason())
         self.frame.read.return_value = [("特殊订单", (1025, 133))]
-        self.assertIsNotNone(self.frame.unavailable_reason())
+        self.assertIsNone(self.frame.unavailable_reason())
+
+    def test_countdown_filters_busy_rows_without_hiding_the_next_order(self):
+        for y in (166, 243, 321, 398):
+            self.add_stars(y, 5)
+        self.frame.read.return_value = [("1小时23分钟", (262, 176)), ("53分钟52秒", (260, 253))]
+        # 第三行的倒计时漏识别，保留其青绿色字迹。最后一行是可派单。
+        self.img[325:335:2, 233:291:2] = (128, 183, 23)
+        self.assertEqual(self.frame.candidates(set()), [(5, 398)])
+
+    def test_same_stars_must_wait_for_the_matching_detail(self):
+        self.frame.text = Mock(side_effect=["拍卖物派送", "帮派补给品派送", "拍卖物派送", "拍卖物派送"])
+        self.assertFalse(self.frame.detail_matches(231))
+        self.assertTrue(self.frame.detail_matches(231))
+
+    def test_timer_appearing_after_scan_advances_to_next_ranked_order(self):
+        self.add_stars(166, 4)
+        self.add_stars(243, 3)
+        ranked = {(4, 0): None, (3, 1): None}
+        self.frame.read.return_value = [("1小时23分钟", (262, 176))]
+        _, candidate = self.task.find_order(self.frame, set(), ranked)
+        self.assertEqual(candidate, (3, 243))
+        self.task.act.assert_not_called()
+
+    def test_first_delivery_notice_is_local_to_one_order(self):
+        for text in (
+            "该订单需要完成一次配送后才能派遣",
+            "该订单需先亲自完成1次派送后才可派遣司机",
+            "无法派遣，请先完成一次配送后再派遣",
+            "完成首次派送后解锁司机派遣功能",
+            "首次配送需由你亲自完成",
+            "您尚未完成过该订单，无法派遣司机",
+            "请先自行派送１次",
+        ):
+            with self.subTest(text=text):
+                self.frame.text = Mock(return_value=text)
+                self.frame.check_notice()
+                self.assertTrue(self.frame.needs_first_delivery)
+        self.frame.text = Mock(return_value="已完成一次配送")
+        self.frame.check_notice()
+        self.assertFalse(self.frame.needs_first_delivery)
+        self.assertFalse(delivery.first_delivery_required("派遣司机已完成一次配送"))
+        self.assertFalse(delivery.first_delivery_required("首次配送奖励已领取"))
+        self.assertFalse(delivery.first_delivery_required("亲自派送 派遣司机"))
+        self.frame.text = Mock(return_value="无法派遣")
+        with self.assertRaisesRegex(delivery.Done, "unavailable"):
+            self.frame.check_notice()
+
+    def test_rejected_order_does_not_end_the_batch(self):
+        self.add_stars(166, 5)
+        self.add_stars(243, 4)
+        self.task.select_order = Mock(side_effect=[delivery.FirstDeliveryRequired(), (self.frame, None)])
+        self.task.after_rejection = Mock(return_value=self.frame)
+        self.task.send = Mock()
+        _, sent = self.task.dispatch_best(self.frame)
+        self.assertTrue(sent)
+        self.task.send.assert_called_once_with(self.frame, 4, 243)
+        self.assertIn((5, 0), self.task.tracking)
+
+    def test_uncertain_tab_does_not_consume_refresh(self):
+        self.task.tab_unconfirmed = True
+        with self.assertRaisesRegex(delivery.Done, "unavailable"):
+            self.task.refresh(self.frame)
+        self.task.act.assert_not_called()
 
     def test_grey_plus_and_bright_portrait_with_dark_corners(self):
         slot = self.img[99:128, -85:-56]
