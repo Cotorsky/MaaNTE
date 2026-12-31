@@ -71,15 +71,28 @@ def orders(img):
     return sorted(rows, key=lambda row: row[1])
 
 
-def thumb(img):
+def thumb_parts(img):
     # 拖动结束时滑块从约 198 变为 155。轨道约 30，限制宽度和高度排除箭头。
     area = img[120:530, 301:311]
     mask = cv2.inRange(area, (115, 115, 115), (255, 255, 255))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 1), np.uint8))
-    for x, y, w, h, _ in cv2.connectedComponentsWithStats(mask)[2][1:]:
-        if h >= 22 and 2 <= w <= 9:
-            return int(301 + x + w // 2), int(120 + y), int(h)
-    return None
+    return [
+        (int(301 + x + w // 2), int(120 + y), int(h))
+        for x, y, w, h, _ in cv2.connectedComponentsWithStats(mask)[2][1:]
+        if h >= 12 and 2 <= w <= 9
+    ]
+
+
+def thumb(img):
+    parts = thumb_parts(img)
+    return parts[0] if len(parts) == 1 and parts[0][2] >= 22 else None
+
+
+def thumb_obscured(img):
+    # 结算后的活动提示会横穿滚动条，曾将 206 像素的滑块截成仅 30 像素的上段。
+    # 无滑块的短列表仍可正常选单。分段或顶部仅剩短条时等下一帧。
+    parts = thumb_parts(img)
+    return len(parts) > 1 or (len(parts) == 1 and parts[0][1] <= 125 and parts[0][2] < 48)
 
 
 def available_driver(img):
@@ -165,6 +178,23 @@ class Frame:
 
     def picker(self):
         return self.find("司机列表", 15, 70, 400, 120)
+
+    def driver_name_matches(self, name):
+        if not name:
+            return False
+        if self.text(480, 125, 620, 185) == name:
+            return True
+        # 黑色描边可能把「小马」读成「小吗」。只保留白色字芯，放大后独立复核完整姓名。
+        crop = self.img[143:178, 515:641]
+        mask = cv2.inRange(crop, (220, 220, 220), (255, 255, 255))
+        if np.count_nonzero(mask) < 20:
+            return False
+        large = cv2.resize(mask, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        detail = self.ctx.run_recognition("CityDeliveryOCR", cv2.cvtColor(large, cv2.COLOR_GRAY2BGR))
+        if detail is None or len(detail.filtered_results) != 1:
+            return False
+        item = detail.filtered_results[0]
+        return item.score >= 0.90 and re.sub(r"\s+", "", item.text) == name
 
     def board(self):
         return self.manage_button() and (
@@ -525,7 +555,7 @@ class Delivery:
 
         def moved(a):
             rows = orders(a.img)
-            if not rows:
+            if not rows or thumb_obscured(a.img):
                 return None
             bar = thumb(a.img)
             # 新订单已经稳定显示且有五星时，不必等滑块精确落在预定像素。
@@ -764,8 +794,7 @@ class Delivery:
             if not a.find("本单预估", 413, 67, 764, 118) or not a.button() or a.img[620:638, -335:-288].mean() < 176:
                 return pending("预估栏或派遣按钮尚未就绪")
             name = a.text(x - 51, y + 47, x + 59, y + 93)
-            preview = a.text(480, 125, 620, 185)
-            if not name or name != preview:
+            if not a.driver_name_matches(name):
                 return pending("列表和预估栏姓名未匹配")
             return name
 
@@ -806,11 +835,11 @@ class Delivery:
         def ready(a):
             if a.order_complete():
                 return "receipt"
-            if not a.board():
+            if not a.board() or thumb_obscured(a.img):
                 return None
             rows = orders(a.img)
             if rows:
-                return tuple(rows), a.active_tab()
+                return tuple(rows), a.active_tab(), thumb(a.img)
             if a.is_empty():
                 return "empty"
             return None
