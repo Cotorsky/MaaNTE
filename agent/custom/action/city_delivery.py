@@ -234,20 +234,32 @@ class Frame:
         detail = re.sub(r"[^\u4e00-\u9fff]", "", self.text(self.w - 306, 77, self.w - 102, 116))
         return min(len(title), len(detail)) >= 3 and (title in detail or detail in title)
 
+    @staticmethod
+    def status_label(text):
+        if match := BUSY.search(text):
+            return match.group()
+        if COUNTDOWN.search(text):
+            return "派遣中（倒计时）"
+        return None
+
     def row_status(self, y, labels):
-        # 进行中的订单在行尾显示绿色倒计时，通常没有「派遣中」字样。
+        # 「已完成」与倒计时同为绿色。先读本行文字，整列漏识别时才单独复核行尾。
+        row = "".join(text for text, (x, cy) in labels if x > 220 and abs(cy - y - 10) <= 16)
+        if status := self.status_label(row):
+            return status
         badge = self.img[y : y + 20, 220:296]
         b, g, r = cv2.split(badge.astype(np.int16))
         green = (g > 105) & (g > r + 40) & (b > r + 25) & (g > b - 15)
-        if np.count_nonzero(green) >= 45 and np.count_nonzero(green.any(axis=0)) >= 16:
-            return "派遣中（倒计时）"
-        for text, (x, cy) in labels:
-            if x > 220 and abs(cy - y - 10) <= 16 and (BUSY.search(text) or COUNTDOWN.search(text)):
-                return text
-        if np.count_nonzero(np.min(badge, axis=2) > 150) > 55:
+        has_green = np.count_nonzero(green) >= 45 and np.count_nonzero(green.any(axis=0)) >= 16
+        if has_green or np.count_nonzero(np.min(badge, axis=2) > 150) > 55:
             label = self.text(219, y - 14, 299, min(537, y + 23))
-            if BUSY.search(label) or COUNTDOWN.search(label):
-                return label
+            if status := self.status_label(label):
+                return status
+            if has_green:
+                # OCR 偶尔漏掉首字。其余读不清的绿色标签仍跳过，避免重复派遣。
+                if "完成" in (row, label):
+                    return "已完成"
+                return "绿色状态（文字未识别）"
         return None
 
     def order_key(self, n, y):
