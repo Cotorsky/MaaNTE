@@ -67,6 +67,40 @@ class CityDeliveryTest(unittest.TestCase):
         self.assertEqual(candidate, (5, 320))
         self.task.act.assert_not_called()
 
+    def test_green_completed_and_countdown_on_adjacent_rows(self):
+        for y in (166, 243, 321):
+            self.add_stars(y, 5)
+        self.img[170:179, 254:285] = (128, 183, 23)
+        self.img[247:256, 240:291] = (128, 183, 23)
+        labels = [("8分钟57秒", (260, 253)), ("已完成", (268, 176))]
+        self.frame.read.return_value = labels
+        self.assertEqual(self.frame.row_status(166, labels), "已完成")
+        self.assertEqual(self.frame.row_status(243, labels), "派遣中（倒计时）")
+        self.assertEqual(self.frame.candidates(set()), [(5, 321)])
+        self.frame.read.assert_called_once_with(202, 105, 300, 537)
+
+    def test_green_status_rechecks_only_the_current_row_when_column_ocr_misses(self):
+        self.img[518:527, 254:285] = (128, 183, 23)
+        labels = [("30分钟42秒", (260, 446)), ("已完威", (268, 522))]
+        self.frame.read.return_value = [("已完成", (268, 522))]
+        self.assertEqual(self.frame.row_status(514, labels), "已完成")
+        self.frame.read.assert_called_once_with(219, 500, 299, 537)
+
+    def test_clipped_completion_text_requires_a_green_badge(self):
+        self.img[170:179, 254:285] = (128, 183, 23)
+        self.frame.read.return_value = [("完成", (268, 176))]
+        self.assertEqual(self.frame.row_status(166, []), "已完成")
+        self.assertIsNone(self.frame.row_status(243, [("完成", (268, 253))]))
+        self.frame.read.return_value = [("7分钟4秒", (262, 176))]
+        self.assertEqual(self.frame.row_status(166, []), "派遣中（倒计时）")
+
+    def test_unreadable_green_badge_stays_skipped_without_claiming_a_countdown(self):
+        self.add_stars(166, 5)
+        self.add_stars(243, 3)
+        self.img[170:179, 254:285] = (128, 183, 23)
+        self.assertEqual(self.frame.row_status(166, []), "绿色状态（文字未识别）")
+        self.assertEqual(self.frame.candidates(set()), [(3, 243)])
+
     def test_completed_detail_with_white_border_and_missing_list_label(self):
         self.add_stars(513, 5)
         self.img[474:513, 23:27] = 245
