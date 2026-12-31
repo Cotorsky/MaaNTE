@@ -149,6 +149,23 @@ class CityDeliveryTest(unittest.TestCase):
         slot[4:25, 13:16] = (127, 186, 250)
         self.assertFalse(self.frame.has_plus())
 
+    def test_preview_white_letters_must_match_the_full_driver_name(self):
+        self.frame.text = Mock(return_value="小吗")
+        self.img[145:175, 515:641] = 217
+        self.img[152:165, 522:552] = 255
+        item = SimpleNamespace(text="小马", score=0.999)
+        self.ctx.run_recognition.return_value = SimpleNamespace(filtered_results=[item])
+        self.assertTrue(self.frame.driver_name_matches("小马"))
+        self.assertFalse(self.frame.driver_name_matches("小明"))
+        item.score = 0.68
+        self.assertFalse(self.frame.driver_name_matches("小马"))
+        self.assertFalse(self.frame.driver_name_matches(""))
+
+    def test_preview_without_letters_does_not_confirm_a_driver(self):
+        self.frame.text = Mock(return_value="")
+        self.assertFalse(self.frame.driver_name_matches("小马"))
+        self.ctx.run_recognition.assert_not_called()
+
     def test_tracking_follows_row_shift_but_not_another_order_with_the_same_stars(self):
         self.add_stars(166, 5)
         self.add_stars(243, 5)
@@ -194,6 +211,40 @@ class CityDeliveryTest(unittest.TestCase):
     def test_scrollbar_remains_detectable_after_dimming(self):
         self.img[270:476, 303:309] = 155
         self.assertEqual(delivery.thumb(self.img), (306, 270, 206))
+        self.assertFalse(delivery.thumb_obscured(self.img))
+
+    def test_activity_banner_splits_thumb_after_settlement(self):
+        self.img[120:326, 303:309] = 155
+        self.img[150:206] = 35
+        self.assertTrue(delivery.thumb_obscured(self.img))
+        self.assertIsNone(delivery.thumb(self.img))
+        self.img[150:206, 303:309] = 155
+        self.assertFalse(delivery.thumb_obscured(self.img))
+        self.assertEqual(delivery.thumb(self.img), (306, 120, 206))
+
+    def test_missing_thumb_is_not_a_clipped_thumb(self):
+        self.assertFalse(delivery.thumb_obscured(self.img))
+        self.img[120:150, 303:309] = 155
+        self.assertTrue(delivery.thumb_obscured(self.img))
+
+    def test_no_scroll_before_the_whole_thumb_is_stable(self):
+        self.add_stars(243, 3)
+        self.frame.order_complete = Mock(return_value=None)
+        self.frame.board = Mock(return_value=True)
+        clipped = self.frame
+        clipped.img[120:150, 303:309] = 155
+        clean = delivery.Frame(self.ctx, self.img.copy())
+        clean.read = Mock(return_value=[])
+        clean.order_complete = Mock(return_value=None)
+        clean.board = Mock(return_value=True)
+        clean.img[120:326, 303:309] = 155
+        self.task.capture = Mock(side_effect=[clipped, clipped, clean, clean])
+        self.task.dispatch_best = Mock(side_effect=delivery.Done("full"))
+        with patch.object(delivery.time, "sleep"), self.assertRaisesRegex(delivery.Done, "full"):
+            self.task.dispatch()
+        self.task.dispatch_best.assert_called_once_with(clean)
+        self.assertEqual(self.task.capture.call_count, 4)
+        self.task.act.assert_not_called()
 
     def test_full_notice_precedes_any_click(self):
         self.frame.text = Mock(return_value="同时派遣数量已达上限")
