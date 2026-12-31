@@ -1,6 +1,7 @@
 """同城派送选单与停止条件。不连接控制器，也不读取游戏截图。"""
 
 import sys
+import tempfile
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -35,6 +36,12 @@ delivery = load_delivery()
 
 class CityDeliveryTest(unittest.TestCase):
     def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.marker = Path(temp.name) / "pending.json"
+        pending = patch.object(delivery, "PENDING_FILE", self.marker)
+        pending.start()
+        self.addCleanup(pending.stop)
         log = patch.object(delivery, "logger")
         log.start()
         self.addCleanup(log.stop)
@@ -70,10 +77,71 @@ class CityDeliveryTest(unittest.TestCase):
         self.task.act.assert_not_called()
 
     def test_tracking_is_not_enough_to_exclude_even_special_orders(self):
-        self.frame.text = Mock(return_value="追踪")
+        self.frame.read.return_value = [("追踪", (1080, 625))]
         self.assertIsNone(self.frame.unavailable_reason())
-        self.frame.read.return_value = [("特殊订单", (1025, 133))]
+        self.frame.read.return_value = [("特殊订单", (1025, 133)), ("追踪", (1080, 625))]
         self.assertIsNone(self.frame.unavailable_reason())
+        self.assertEqual(self.frame.text(910, 580, 1260, 675), "特殊订单追踪")
+
+    def test_top_fragment_never_validates_old_details(self):
+        self.add_stars(127, 5)
+        self.assertFalse(self.frame.detail_matches(127))
+        self.assertEqual(self.frame.candidates(set()), [])
+        with self.assertRaises(RuntimeError):
+            self.task.send(self.frame, 5, 127)
+        self.task.act.assert_not_called()
+
+    def test_job_deadline_and_stop_do_not_wait_on_the_native_handle(self):
+        job = Mock(done=False)
+        self.task.controller.post_screencap.return_value = job
+        with patch.object(delivery.time, "monotonic", side_effect=[0, 0, 0, 20]), self.assertRaises(TimeoutError):
+            self.task.capture()
+        job.wait.assert_not_called()
+        self.ctx.tasker.stopping = True
+        with self.assertRaises(delivery.Interrupted):
+            self.task.wait_job(job)
+        job.wait.assert_not_called()
+
+    def test_progress_extends_deadline_but_not_indefinitely(self):
+        with patch.object(delivery.time, "monotonic") as clock:
+            clock.return_value = 0
+            task = delivery.Delivery(self.ctx)
+            clock.return_value = 290
+            task.progress()
+            clock.return_value = 310
+            task.guard()
+            clock.return_value = 600
+            with self.assertRaises(TimeoutError):
+                task.guard()
+
+    def test_uncertain_submit_blocks_retry_until_management_confirms_both_fields(self):
+        self.task.act = Mock()
+        self.frame.button = Mock(return_value=(1066, 626))
+        self.task.wait = Mock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            self.task.submit(self.frame, "拍卖物派送", "小马", Mock())
+        self.task.act.assert_called_once()
+        retry = delivery.Delivery(self.ctx)
+        retry.act = Mock()
+        with self.assertRaises(RuntimeError):
+            retry.submit(self.frame, "拍卖物派送", "小马", Mock())
+        with self.assertRaises(RuntimeError):
+            retry.dispatch()
+        retry.act.assert_not_called()
+        self.frame.manage_title = Mock(return_value=True)
+        self.frame.read.return_value = [("小马", (216, 280)), ("拍卖物派送", (484, 340))]
+        self.assertFalse(retry.reconcile(self.frame))
+        self.assertTrue(self.marker.exists())
+        self.frame.read.return_value = [("小马", (216, 280)), ("拍卖物派送", (484, 230))]
+        self.assertTrue(retry.reconcile(self.frame))
+        self.assertFalse(self.marker.exists())
+
+    def test_definitive_rejection_releases_pending_marker(self):
+        self.frame.button = Mock(return_value=(1066, 626))
+        self.task.wait = Mock(side_effect=delivery.Done("full"))
+        with self.assertRaisesRegex(delivery.Done, "full"):
+            self.task.submit(self.frame, "拍卖物派送", "小马", Mock())
+        self.assertFalse(self.marker.exists())
 
     def test_countdown_filters_busy_rows_without_hiding_the_next_order(self):
         for y in (166, 243, 321, 398):
@@ -171,9 +239,13 @@ class CityDeliveryTest(unittest.TestCase):
         self.add_stars(243, 5)
         self.img[153:167, 46:78] = (80, 120, 200)
         self.img[230:244, 46:78] = (80, 120, 200)
-        self.task.tracking[(5, 1)] = self.frame.order_icon(243)
+        self.frame.row_title = Mock(return_value="拍卖物派送")
+        self.task.tracking[(5, 1)] = self.frame.identity(243)
         self.task.order_sent(0)
         self.assertEqual(self.task.find_order(self.frame, set())[1], (5, 243))
+        self.frame.row_title.return_value = "高价值物品派送"
+        self.assertEqual(self.task.find_order(self.frame, set())[1], (5, 166))
+        self.frame.row_title.return_value = "拍卖物派送"
         self.img[153:167, 46:78] = (210, 60, 30)
         self.assertEqual(self.task.find_order(self.frame, set())[1], (5, 166))
         self.task.act.assert_not_called()
@@ -194,18 +266,24 @@ class CityDeliveryTest(unittest.TestCase):
         self.assertEqual(self.task.scroll.call_count, 2)
 
     def test_free_refresh_clears_tracking_only_after_confirmation(self):
-        self.task.tracking[(5, 0)] = self.frame.order_icon(166)
+        self.task.tracking[(5, 0)] = self.frame.identity(166)
         self.task.last_refresh = float("inf")
         self.img[565:578, 53:97] = 220
         self.frame.read.return_value = [("刷新：1/1", (166, 573))]
-        self.task.wait = Mock(side_effect=TimeoutError)
-        with patch.object(delivery, "PrintT"), self.assertRaises(TimeoutError):
+        self.frame.board = Mock(return_value=True)
+        self.frame.is_empty = Mock(return_value=True)
+        self.task.capture = Mock(return_value=self.frame)
+        with patch.object(delivery, "PrintT"), patch.object(delivery.time, "sleep"), patch.object(
+            delivery.time, "monotonic", side_effect=[0, 1, 2, 13]
+        ), self.assertRaises(TimeoutError):
             self.task.refresh(self.frame)
         self.assertIn((5, 0), self.task.tracking)
         self.task.last_refresh = float("inf")
-        self.task.wait = Mock(return_value=self.frame)
-        with patch.object(delivery, "PrintT"):
+        self.frame.text = Mock(side_effect=["刷新：1/1", "刷新：1/1", "刷新：0/1", "刷新：0/1"])
+        self.task.capture.reset_mock()
+        with patch.object(delivery, "PrintT"), patch.object(delivery.time, "sleep"):
             self.task.refresh(self.frame)
+        self.assertEqual(self.task.capture.call_count, 3)
         self.assertFalse(self.task.tracking)
 
     def test_scrollbar_remains_detectable_after_dimming(self):
@@ -260,10 +338,13 @@ class CityDeliveryTest(unittest.TestCase):
         self.frame.board = Mock(return_value=True)
         self.frame.active_tab = Mock(return_value=True)
         self.frame.find = Mock(return_value=(166, 573))
-        self.frame.text = Mock(side_effect=["刷新：1/1", "刷新：0/1"])
-        self.task.wait = Mock(return_value=self.frame)
-        with patch.object(delivery, "PrintT"), self.assertRaisesRegex(delivery.Done, "empty"):
+        self.frame.text = Mock(side_effect=["刷新：1/1", "刷新：0/1", "刷新：0/1", "刷新：0/1"])
+        self.task.capture = Mock(return_value=self.frame)
+        with patch.object(delivery, "PrintT"), patch.object(delivery.time, "sleep"), self.assertRaisesRegex(
+            delivery.Done, "empty"
+        ):
             self.task.dispatch()
+        self.assertEqual(self.task.capture.call_count, 6)
         self.task.act.assert_called_once_with(self.frame, (166, 573))
 
     def test_unchanged_refresh_count_does_not_spend_again(self):

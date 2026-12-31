@@ -44,12 +44,39 @@ def afk_entries(root, controller):
     return wanted - other
 
 
+def current_client_size(hwnd):
+    from . import win32_process as win
+
+    current = win.find_window_by_process(
+        "HTGame.exe", hwnd_class="UnrealWindow", selected_hwnd=hwnd
+    )
+    return win.get_client_size(current) if current else None
+
+
+def refresh_screen(hwnd, fallback=None):
+    """还原失败或窗口重建后，用实际客户区校正坐标缩放。"""
+    try:
+        size = current_client_size(hwnd)
+    except (OSError, ValueError):
+        size = None
+    if not size or min(size) <= 0:
+        size = fallback
+    if size and min(size) > 0:
+        screen.update_screen_size(*size)
+
+
 class WindowLease:
     """持有子进程的输入管道。父进程异常退出时，子进程也能收到 EOF 并还原窗口。"""
 
     def __init__(self, hwnd):
+        if type(hwnd) is not int or not 0 < hwnd < 2**64:
+            raise ValueError("invalid HWND")
+        self.hwnd = hwnd
+        # 固定解释器、同目录脚本，唯一动态参数为十进制整数。无需 shell 转义。
+        script = Path(__file__).resolve().with_name("afk_window.py")
         self.process = subprocess.Popen(
-            [sys.executable, "-B", str(Path(__file__).with_name("afk_window.py")), str(hwnd)],
+            [sys.executable, "-B", str(script), str(hwnd)],
+            shell=False,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -75,24 +102,34 @@ class WindowLease:
                 raise RuntimeError(result.get("error", "窗口调整失败"))
             self.original_size = tuple(result["before"])
             screen.update_screen_size(1280, 720)
-            logger.info("[AFK] 挂机窗口 %s → 1280×720，已核对客户区", self.original_size)
+            logger.info(
+                "[AFK] 挂机窗口 %s → 1280×720，已核对客户区", self.original_size
+            )
         except (OSError, ValueError, KeyError, RuntimeError):
             self.close()
             raise
 
+    def _finish_later(self):
+        self.process.wait()
+        self.process.stdout.close()
+        refresh_screen(self.hwnd, self.original_size)
+
     def close(self):
-        self.process.stdin.close()
         try:
+            self.process.stdin.close()
             code = self.process.wait(timeout=4)
         except subprocess.TimeoutExpired:
             logger.warning("[AFK] 还原窗口尚未完成，恢复进程将继续处理")
+            threading.Thread(target=self._finish_later, daemon=True).start()
             return
+        finally:
+            refresh_screen(self.hwnd, self.original_size)
         self.process.stdout.close()
-        if code:
+        if code == 3:
+            logger.info("[AFK] 同一窗口仍有其他挂机任务，暂不还原")
+        elif code:
             logger.warning("[AFK] 窗口恢复进程退出码 %d，请检查游戏窗口", code)
         elif self.original_size:
-            if min(self.original_size) > 0:
-                screen.update_screen_size(*self.original_size)
             logger.info("[AFK] 已恢复挂机前的窗口状态，原客户区 %s", self.original_size)
 
 
@@ -149,7 +186,11 @@ class AfkResolution(TaskerEventSink):
                         self.lease = self.lease_factory(hwnd)
                         self.hwnd = hwnd
                     self.active.add(task_id)
-                elif msg in ("Tasker.Task.Succeeded", "Tasker.Task.Failed", "Tasker.Task.Stopped"):
+                elif msg in (
+                    "Tasker.Task.Succeeded",
+                    "Tasker.Task.Failed",
+                    "Tasker.Task.Stopped",
+                ):
                     if task_id not in self.active:
                         return
                     self.active.discard(task_id)
@@ -158,12 +199,23 @@ class AfkResolution(TaskerEventSink):
                         self.timer = threading.Timer(IDLE_SECONDS, self._idle)
                         self.timer.daemon = True
                         self.timer.start()
-        except (KeyError, OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        except (
+            KeyError,
+            OSError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as exc:
             logger.warning("[AFK] 临时窗口管理未生效，保留原任务流程：%s", exc)
 
 
 def register_afk_resolution(server, root):
-    if os.name != "nt" or pienv.client_name().upper() != "MXU" or pienv.controller_type() != "Win32":
+    if (
+        os.name != "nt"
+        or pienv.client_name().upper() != "MXU"
+        or pienv.controller_type() != "Win32"
+    ):
         return None
     controller = pienv.controller_name()
     if controller not in ("Win32", "Win32-Front", "Win32-Background"):

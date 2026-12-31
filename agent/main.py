@@ -543,11 +543,11 @@ def agent(is_dev_mode=False):
             Library.version(),
             Library.agent_server_libpath,
         )
-        _check_game_resolution(auto_resize=resolution is not None)
         if not AgentServer.start_up(socket_id):
             raise RuntimeError("AgentServer.start_up() failed")
         try:
             logger.info("AgentServer启动")
+            _check_game_resolution(auto_resize=resolution is not None)
             AgentServer.join()
         finally:
             if resolution is not None:

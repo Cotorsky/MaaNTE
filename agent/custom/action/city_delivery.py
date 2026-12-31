@@ -1,7 +1,9 @@
 """同城派送。画面按高度归一到 720，订单靠左、详情靠右、弹窗居中。"""
 
+import json
 import re
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -12,6 +14,10 @@ from utils.logger import logger
 from utils.maafocus import PrintT
 
 FIRST_DELIVERY = "需先完成一次配送"
+PENDING_FILE = Path(__file__).resolve().parents[3] / "config" / "city-delivery-pending.json"
+MIN_TITLE_Y = 151
+JOB_TIMEOUT = 5
+IDLE_TIMEOUT = 300
 BUSY = re.compile(r"已完成|已派遣|派遣中|派送中|配送中|已派送|已配送")
 COUNTDOWN = re.compile(r"\d+(?:小?时|分钟|分\d+秒|秒)")
 
@@ -216,14 +222,14 @@ class Frame:
         return blocked.group() if blocked else None
 
     def row_title(self, y):
-        if y < 151:
+        if y < MIN_TITLE_Y:
             return ""
         return re.sub(r"[^\u4e00-\u9fff]", "", self.text(84, y - 48, 240, y - 15))
 
     def detail_matches(self, y):
         # 切换同星订单时左侧选框会先移动，右侧可能还在显示上一单。
-        if y < 151:  # 顶部残行的标题被列表边界遮住
-            return True
+        if y < MIN_TITLE_Y:
+            return False
         title = self.row_title(y)
         detail = re.sub(r"[^\u4e00-\u9fff]", "", self.text(self.w - 306, 77, self.w - 102, 116))
         return min(len(title), len(detail)) >= 3 and (title in detail or detail in title)
@@ -254,6 +260,9 @@ class Frame:
         # 只取货物图标下半部，列表首行被裁掉标题时也可比对。不要保留整帧。
         return self.img[y - 13 : y + 1, 46:78].copy()
 
+    def identity(self, y):
+        return self.row_title(y), self.order_icon(y)
+
     def matches_icon(self, y, icon):
         # 滑动或移除上一单后允许图标有几像素的位移。
         area = self.img[y - 16 : y + 4, 43:81]
@@ -265,12 +274,17 @@ class Frame:
         labels = self.read(202, 105, 300, 537)
         visible = []
         for n, y in orders(self.img):
+            # 相邻视口有重叠。残行只在能读全标题的上一屏参与排序，不记入跳过集合。
+            if y < MIN_TITLE_Y:
+                continue
             key = self.order_key(n, y)
             if key in skipped:
                 continue
-            if tracking and key in tracking and self.matches_icon(y, tracking[key]):
-                skipped.add(key)
-                continue
+            if tracking and key in tracking:
+                title, icon = tracking[key]
+                if title and self.row_title(y) == title and self.matches_icon(y, icon):
+                    skipped.add(key)
+                    continue
             reason = self.row_status(y, labels)
             if not reason and self.row_selected(y) and self.detail_stars() == n:
                 blocked = self.unavailable_reason()
@@ -314,10 +328,25 @@ class Delivery:
     def __init__(self, context):
         self.ctx = context
         self.controller = context.tasker.controller
-        self.until = time.monotonic() + 300
+        self.progress()
         self.stage = "start"
         self.tracking = {}
         self.tab_unconfirmed = False
+
+    def progress(self):
+        # 仅在提交或刷新得到确认后续期。反复滚动、反复识别不算进展。
+        self.until = time.monotonic() + IDLE_TIMEOUT
+
+    def wait_job(self, job, *, releasing=False):
+        # MaaFramework Job.wait() 没有超时参数，轮询作业状态才能响应任务停止。
+        deadline = time.monotonic() + JOB_TIMEOUT
+        while not job.done:
+            if not releasing:
+                self.guard()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"controller job: {self.stage}")
+            time.sleep(0.025)
+        return job.succeeded
 
     def guard(self):
         if self.ctx.tasker.stopping:
@@ -327,8 +356,7 @@ class Delivery:
 
     def capture(self):
         self.guard()
-        job = self.controller.post_screencap().wait()
-        if not job.succeeded:
+        if not self.wait_job(self.controller.post_screencap()):
             raise RuntimeError("screencap failed")
         f = Frame(self.ctx, self.controller.cached_image)
         f.check_notice()
@@ -362,7 +390,7 @@ class Delivery:
         else:
             x, y = point
             job = self.controller.post_click(round(x * f.scale), round(y * f.scale))
-        if not job.wait().succeeded:
+        if not self.wait_job(job):
             raise RuntimeError("input failed")
         logger.debug("[CityDelivery] %s click=%s key=%s drag=%s", self.stage, point, key, drag)
 
@@ -378,7 +406,7 @@ class Delivery:
             target = (x + offset[0], y + offset[1])
             px, py = (round(v * a.scale) for v in target)
             self.guard()
-            moved = self.controller.post_touch_move(px, py).wait().succeeded
+            moved = self.wait_job(self.controller.post_touch_move(px, py))
 
             def focused(b):
                 state, point = locate(b)
@@ -399,12 +427,13 @@ class Delivery:
                 return b
             self.guard()
             logger.debug("[CityDelivery] %s hover=%s press=%s", source, moved, target)
-            if not self.controller.post_touch_down(px, py).wait().succeeded:
-                raise RuntimeError("menu press failed")
+            down = self.controller.post_touch_down(px, py)
             try:
+                if not self.wait_job(down):
+                    raise RuntimeError("menu press failed")
                 time.sleep(0.15)  # 按压时长，覆盖多个游戏帧。
             finally:
-                if not self.controller.post_touch_up().wait().succeeded:
+                if not self.wait_job(self.controller.post_touch_up(), releasing=True):
                     raise RuntimeError("menu release failed")
             return None
 
@@ -504,6 +533,9 @@ class Delivery:
                     return
             self.act(f, f.manage_button())
             f = self.wait("management panel", lambda a: a.manage_title(), True)
+
+        if PENDING_FILE.exists():
+            self.wait("reconcile previous dispatch", self.reconcile)
 
         def settle_all(a):
             return a.find("全部结算|一键结算", a.c + 262, 570, a.c + 500, 650)
@@ -677,31 +709,34 @@ class Delivery:
                 return f, False
             n, y = candidate
             key = f.order_key(n, y)
-            icon = f.order_icon(y)
+            identity = f.identity(y)
             logger.info("[CityDelivery] %d-star order y=%d", n, y)
             try:
                 f, reason = self.select_order(f, n, y)
                 if not reason:
                     if self.send(f, n, y):
                         # 有时订单保留在原处，其他订单的行号也不变。
-                        self.tracking[key] = icon
+                        self.tracking[key] = identity
                     else:
                         self.order_sent(key[1])
+                    self.progress()
                     return f, True
             except FirstDeliveryRequired:
                 reason = FIRST_DELIVERY
                 f = self.after_rejection()
             logger.info("[CityDelivery] 选单后跳过 %d 星订单 y=%d，%s", n, y, reason)
-            self.tracking[key] = icon
+            self.tracking[key] = identity
             skipped.add(key)
 
     def order_sent(self, slot):
         # 派成功后该行离开待派列表，后面的行依次前移。复用前还要核对星级和图标。
         self.tracking = {
-            (n, row - 1 if row > slot else row): icon for (n, row), icon in self.tracking.items() if row != slot
+            (n, row - 1 if row > slot else row): identity for (n, row), identity in self.tracking.items() if row != slot
         }
 
     def refresh(self, f):
+        if not thumb(f.img) and any(y < MIN_TITLE_Y for _, y in orders(f.img)):
+            raise RuntimeError("cannot verify a clipped order without a scrollbar")
         if self.tab_unconfirmed:
             logger.warning("[CityDelivery] 有订单未能确认司机页，保留免费刷新次数")
             raise Done("unavailable")
@@ -736,10 +771,46 @@ class Delivery:
 
         self.wait("refresh result", refreshed, True)
         self.tracking.clear()
+        self.progress()
+
+    def reconcile(self, frame):
+        # 管理页每行左侧头像下方是司机，中部上方是订单名。必须在同一行匹配两者。
+        if not frame.manage_title():
+            return False
+        record = json.loads(PENDING_FILE.read_text(encoding="utf-8"))
+        c = frame.c
+        lines = frame.read(c - 486, 190, c - 72, 572)
+        for text, (x, y) in lines:
+            if text != record["driver"] or x >= c - 355:
+                continue
+            if any(title == record["title"] and tx > c - 250 and 32 <= y - ty <= 72 for title, (tx, ty) in lines):
+                PENDING_FILE.unlink()
+                logger.info("[CityDelivery] 已在管理页核实上一次派遣")
+                return True
+        return False
+
+    def submit(self, frame, title, driver, submitted):
+        # 独占创建，防止另一任务在结果不明确时再次按下派遣。超时、停止或断开都保留记录。
+        self.guard()
+        PENDING_FILE.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with PENDING_FILE.open("x", encoding="utf-8") as stream:
+                json.dump({"title": title, "driver": driver}, stream, ensure_ascii=False)
+        except FileExistsError as exc:
+            raise RuntimeError("previous dispatch not confirmed") from exc
+        try:
+            self.act(frame, frame.button())
+            result = self.wait("dispatch result", submitted, True, 15, attempting=True)
+        except (FirstDeliveryRequired, Done):
+            # 满员、首次配送限制等是明确拒绝。
+            PENDING_FILE.unlink()
+            raise
+        PENDING_FILE.unlink()
+        return result
 
     def send(self, f, n, y_order):
         """提交后等待列表更新。返回原位置是否仍显示正在派遣的订单。"""
-        if not f.active_tab() or f.unavailable_reason() or f.detail_stars() != n:
+        if not f.active_tab() or f.unavailable_reason() or f.detail_stars() != n or not f.detail_matches(y_order):
             raise RuntimeError("order is not ready for dispatch")
         key = f.order_key(n, y_order)
         icon = f.order_icon(y_order)
@@ -799,8 +870,10 @@ class Delivery:
             return name
 
         f = self.wait("driver selected", chosen, True, attempting=True)
-        logger.info("[CityDelivery] 已选择司机 %s", chosen(f))
-        self.act(f, f.button())
+        driver = chosen(f)
+        if not driver:
+            raise RuntimeError("driver confirmation changed")
+        logger.info("[CityDelivery] 已选择司机 %s", driver)
         dismissed = set()
 
         def submitted(a):
@@ -825,11 +898,13 @@ class Delivery:
                 self.dialog(a, dismissed, "send")
             return False
 
-        result = self.wait("dispatch result", submitted, True, 15, attempting=True)
+        result = self.submit(f, title, driver, submitted)
         PrintT(self.ctx, "delivery.sent", n)
         return submitted(result) == "busy"
 
     def dispatch(self):
+        if PENDING_FILE.exists():
+            raise RuntimeError("上次派遣结果不明确，请先核对派遣管理和 config/city-delivery-pending.json")
         self.last_refresh = float("inf")
 
         def ready(a):
