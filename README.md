@@ -2,7 +2,7 @@
 <div align="center">
   <img alt="LOGO" src="./assets/logo.png" width="256" height="256" />
 
-# MaaNTE
+# 《异环》小助手定制版｜MaaNTE · Cotorsky Edition
 
   <p align="center">
     MAA异环小助手
